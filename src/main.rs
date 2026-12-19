@@ -52,15 +52,8 @@ async fn main() -> anyhow::Result<()> {
 
     let (flarmnet_file, ogn_ddb_records) = join!(flarmnet_fut, ogn_fut);
     let flarmnet_file = flarmnet_file?;
-    let ogn_ddb_records = optional_ogn_records(ogn_ddb_records);
-
-    let weglide_devices = match weglide_fut.await {
-        Ok(devices) => devices,
-        Err(err) => {
-            warn!("failed to fetch weglide devices: {err}");
-            Vec::new()
-        }
-    };
+    let ogn_ddb_records = optional_devices("OGN devices", ogn_ddb_records);
+    let weglide_devices = optional_devices("WeGlide devices", weglide_fut.await);
 
     let mut flarmnet_map: HashMap<_, _> = flarmnet_file
         .records
@@ -167,9 +160,9 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn optional_ogn_records(result: anyhow::Result<Vec<ogn::Device>>) -> Vec<ogn::Device> {
+fn optional_devices(source: &str, result: anyhow::Result<Vec<ogn::Device>>) -> Vec<ogn::Device> {
     result.unwrap_or_else(|error| {
-        warn!("failed to fetch OGN devices: {error}");
+        warn!("failed to fetch {source}: {error}");
         Vec::new()
     })
 }
@@ -250,8 +243,8 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn test_missing_ogn_data_is_ignored() {
-        let records = optional_ogn_records(Err(anyhow!("OGN unavailable")));
+    fn test_missing_devices_are_ignored() {
+        let records = optional_devices("OGN devices", Err(anyhow!("OGN unavailable")));
 
         assert!(records.is_empty());
     }
