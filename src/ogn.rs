@@ -51,6 +51,13 @@ impl Device {
 pub async fn get_ddb(client: &ClientWithMiddleware) -> anyhow::Result<Vec<Device>> {
     info!("Downloading OGN DDB…");
     let contents = download::get_with_cache_fallback(client, "OGN DDB", DDB_URL).await?;
-    let ogn_ddb: DeviceDatabase = serde_json::from_slice(&contents)?;
-    Ok(ogn_ddb.devices)
+    parse_ddb(&contents)
+}
+
+/// Parses an OGN DDB JSON document into its devices.
+///
+/// Fails when `contents` isn't a DDB JSON document.
+pub fn parse_ddb(contents: &[u8]) -> anyhow::Result<Vec<Device>> {
+    let ddb: DeviceDatabase = serde_json::from_slice(contents)?;
+    Ok(ddb.devices)
 }

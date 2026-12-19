@@ -79,7 +79,7 @@ async fn main() -> anyhow::Result<()> {
 
     let mut weglide_map: HashMap<_, _> = weglide_devices
         .into_iter()
-        .map(|record| (record.id.to_lowercase(), record))
+        .map(|record| (record.device_id.to_lowercase(), record))
         .collect();
 
     debug!(weglide_count = weglide_map.len());
@@ -182,9 +182,11 @@ struct MergedRecord {
 fn merge(
     flarmnet_record: Option<::flarmnet::Record>,
     ogn_device: Option<ogn::Device>,
-    weglide_device: Option<weglide::Device>,
+    weglide_device: Option<ogn::Device>,
 ) -> Option<MergedRecord> {
-    let mut merged = ogn_device.map(|it| it.into_flarmnet_record());
+    let mut merged = weglide_device
+        .or(ogn_device)
+        .map(|it| it.into_flarmnet_record());
 
     merged = match (merged, flarmnet_record) {
         (None, None) => None,
@@ -208,43 +210,14 @@ fn merge(
         }
     };
 
-    match (merged, weglide_device) {
-        (None, None) => None,
-        (Some(record), None) => Some(MergedRecord { record, user: None }),
-        (None, Some(device)) => {
-            let user = Some(device.user.clone());
-            Some(MergedRecord {
-                record: device.into_flarmnet_record(),
-                user,
-            })
-        }
-        (Some(mut merged), Some(device)) => {
-            let mut user = None;
-            if merged.call_sign == device.competition_id.unwrap_or_default() {
-                merged.pilot_name = device.user.name.clone();
-                user = Some(device.user);
-
-                if merged.registration.is_empty() {
-                    merged.registration = device.name.unwrap_or_default();
-                }
-
-                if merged.plane_type.is_empty() {
-                    merged.plane_type = device.aircraft.map(|it| it.name).unwrap_or_default();
-                }
-            }
-            Some(MergedRecord {
-                record: merged,
-                user,
-            })
-        }
-    }
+    merged.map(|record| MergedRecord { record, user: None })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use anyhow::anyhow;
-    use serde_json::{json, Value};
+    use serde_json::json;
 
     #[test]
     fn test_missing_ogn_data_is_ignored() {
@@ -295,6 +268,26 @@ mod tests {
     }
 
     #[test]
+    fn test_weglide_device_replaces_ogn_device() {
+        let ogn = ogn_device("D1234", "ZZ");
+        let weglide = ogn_device("D-1234", "XY");
+        let merged = merge(Some(flarmnet_record("XY")), Some(ogn), Some(weglide)).unwrap();
+
+        assert_eq!(
+            merged.record,
+            ::flarmnet::Record {
+                flarm_id: "ABCDEF".into(),
+                pilot_name: "FlarmNet pilot".into(),
+                airfield: "EDKA".into(),
+                plane_type: "ASK 21".into(),
+                registration: "D-1234".into(),
+                call_sign: "XY".into(),
+                frequency: "123.450".into(),
+            }
+        );
+    }
+
+    #[test]
     fn test_flarmnet_details_skip_mismatched_ogn_device() {
         let device = ogn_device("D-1234", "XY");
         let merged = merge(Some(flarmnet_record("ZZ")), Some(device), None).unwrap();
@@ -310,103 +303,6 @@ mod tests {
                 call_sign: "XY".into(),
                 frequency: "".into(),
             }
-        );
-    }
-
-    fn export_weglide(user: Value, call_sign: Option<&str>) -> Value {
-        let device = serde_json::from_value(json!({
-            "id": "ABCDEF",
-            "name": "D-1234",
-            "competition_id": "XY",
-            "until": null,
-            "user": user,
-        }))
-        .unwrap();
-        let record = call_sign.map(|call_sign| ::flarmnet::Record {
-            flarm_id: "ABCDEF".into(),
-            pilot_name: "Existing pilot".into(),
-            airfield: String::new(),
-            plane_type: String::new(),
-            registration: "D-1234".into(),
-            call_sign: call_sign.into(),
-            frequency: String::new(),
-        });
-        let merged = merge(record, None, Some(device)).unwrap();
-        let record = SerializableRecord::from_record(&merged.record, merged.user.as_ref());
-        serde_json::to_value(record).unwrap()
-    }
-
-    #[test]
-    fn test_weglide_profile_fields() {
-        for call_sign in [None, Some("XY")] {
-            let exported = export_weglide(
-                json!({
-                    "id": 123,
-                    "name": "Pilot",
-                    "image": "123/profile/photo.jpg",
-                    "club": { "id": 456, "name": "Gliding Club" },
-                }),
-                call_sign,
-            );
-            assert_eq!(
-                exported,
-                json!({
-                    "flarm_id": "ABCDEF",
-                    "pilot_name": "Pilot",
-                    "registration": "D-1234",
-                    "call_sign": "XY",
-                    "image_url": "https://files.weglide.org/123/profile/photo.jpg",
-                    "weglide_user_id": 123,
-                    "club_name": "Gliding Club",
-                    "weglide_club_id": 456,
-                })
-            );
-        }
-    }
-
-    #[test]
-    fn test_missing_weglide_profile_fields() {
-        for extra in [
-            json!({}),
-            json!({"image": null, "club": null}),
-            json!({"image": ""}),
-        ] {
-            let mut user = json!({ "id": 123, "name": "Pilot" });
-            user.as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            assert_eq!(
-                export_weglide(user, None),
-                json!({
-                    "flarm_id": "ABCDEF",
-                    "pilot_name": "Pilot",
-                    "registration": "D-1234",
-                    "call_sign": "XY",
-                    "weglide_user_id": 123,
-                })
-            );
-        }
-    }
-
-    #[test]
-    fn test_mismatched_weglide_profile_is_omitted() {
-        let exported = export_weglide(
-            json!({
-                "id": 123,
-                "name": "Pilot",
-                "image": "123/profile/photo.jpg",
-                "club": { "id": 456, "name": "Gliding Club" },
-            }),
-            Some("ZZ"),
-        );
-        assert_eq!(
-            exported,
-            json!({
-                "flarm_id": "ABCDEF",
-                "pilot_name": "Existing pilot",
-                "registration": "D-1234",
-                "call_sign": "ZZ",
-            })
         );
     }
 }

@@ -128,7 +128,6 @@ mod tests {
         let record = weglide_record();
         let user = UserRef {
             id: 123,
-            name: "Pilot".to_string(),
             image: Some("123/profile/photo.jpg".to_string()),
             club: Some(ClubRef {
                 id: 456,
@@ -156,7 +155,6 @@ mod tests {
         for image in [None, Some(String::new())] {
             let user = UserRef {
                 id: 123,
-                name: "Pilot".to_string(),
                 image,
                 club: None,
             };
