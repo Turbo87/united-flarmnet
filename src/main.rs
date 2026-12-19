@@ -117,7 +117,7 @@ async fn main() -> anyhow::Result<()> {
 
     let xcsoar_records = merged
         .iter()
-        .filter_map(|merged| sanitize_record_for_xcsoar(&merged.record))
+        .filter_map(MergedRecord::xcsoar_record)
         .collect();
     let xcsoar_file = ::flarmnet::File {
         version: flarmnet_file.version,
@@ -174,9 +174,34 @@ fn optional_ogn_records(result: anyhow::Result<Vec<ogn::Device>>) -> Vec<ogn::De
     })
 }
 
+/// Registration field length of the XCSoar format, in characters.
+const XCSOAR_REGISTRATION_LENGTH: usize = 7;
+
 struct MergedRecord {
     record: ::flarmnet::Record,
+    ogn_registration: Option<String>,
     user: Option<weglide::UserRef>,
+}
+
+impl MergedRecord {
+    /// Returns the sanitized record for `united.fln`, or `None` if it has no data.
+    ///
+    /// A registration that doesn't fit the XCSoar format is replaced by the
+    /// OGN registration of the same device, because the writer cuts off
+    /// longer values. WeGlide adds dashes to registrations, which can push
+    /// them past the limit while the OGN value of the same device fits.
+    fn xcsoar_record(&self) -> Option<::flarmnet::Record> {
+        let too_long = self.record.registration.chars().count() > XCSOAR_REGISTRATION_LENGTH;
+        let registration = match &self.ogn_registration {
+            Some(ogn) if too_long => ogn,
+            _ => &self.record.registration,
+        };
+        let record = ::flarmnet::Record {
+            registration: registration.clone(),
+            ..self.record.clone()
+        };
+        sanitize_record_for_xcsoar(&record)
+    }
 }
 
 fn merge(
@@ -184,6 +209,7 @@ fn merge(
     ogn_device: Option<ogn::Device>,
     weglide_device: Option<ogn::Device>,
 ) -> Option<MergedRecord> {
+    let ogn_registration = ogn_device.as_ref().map(|it| it.registration.clone());
     let mut merged = weglide_device
         .or(ogn_device)
         .map(|it| it.into_flarmnet_record());
@@ -210,7 +236,11 @@ fn merge(
         }
     };
 
-    merged.map(|record| MergedRecord { record, user: None })
+    merged.map(|record| MergedRecord {
+        record,
+        ogn_registration,
+        user: None,
+    })
 }
 
 #[cfg(test)]
@@ -304,5 +334,24 @@ mod tests {
                 frequency: "".into(),
             }
         );
+    }
+
+    #[test]
+    fn test_xcsoar_record_uses_ogn_registration_when_weglide_registration_is_too_long() {
+        let ogn = ogn_device("OKDUG45", "XY");
+        let weglide = ogn_device("OK-DUG45", "XY");
+        let merged = merge(None, Some(ogn), Some(weglide)).unwrap();
+
+        assert_eq!(merged.record.registration, "OK-DUG45");
+        assert_eq!(merged.xcsoar_record().unwrap().registration, "OKDUG45");
+    }
+
+    #[test]
+    fn test_xcsoar_record_keeps_weglide_registration_that_fits() {
+        let ogn = ogn_device("D1234", "XY");
+        let weglide = ogn_device("D-1234", "XY");
+        let merged = merge(None, Some(ogn), Some(weglide)).unwrap();
+
+        assert_eq!(merged.xcsoar_record().unwrap().registration, "D-1234");
     }
 }
