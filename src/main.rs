@@ -10,6 +10,7 @@ use reqwest_middleware::ClientBuilder;
 use reqwest_retry::{policies::ExponentialBackoff, RetryTransientMiddleware};
 use reqwest_tracing::TracingMiddleware;
 use std::collections::{HashMap, HashSet};
+use std::env;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::PathBuf;
@@ -162,9 +163,25 @@ async fn main() -> anyhow::Result<()> {
 
 fn optional_devices(source: &str, result: anyhow::Result<Vec<ogn::Device>>) -> Vec<ogn::Device> {
     result.unwrap_or_else(|error| {
-        warn!("failed to fetch {source}: {error}");
+        let message = format!("failed to fetch {source}: {error}");
+        warn!("{message}");
+        if env::var_os("GITHUB_ACTIONS").is_some() {
+            println!("{}", github_warning(&message));
+        }
         Vec::new()
     })
+}
+
+/// Formats `message` as a GitHub Actions workflow command that shows a warning
+/// annotation on the run.
+///
+/// GitHub requires `%`, CR and LF in the message to be percent-encoded.
+fn github_warning(message: &str) -> String {
+    let message = message
+        .replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A");
+    format!("::warning::{message}")
 }
 
 /// Registration field length of the XCSoar format, in characters.
@@ -346,5 +363,13 @@ mod tests {
         let merged = merge(None, Some(ogn), Some(weglide)).unwrap();
 
         assert_eq!(merged.xcsoar_record().unwrap().registration, "D-1234");
+    }
+
+    #[test]
+    fn test_github_warning_escapes_message() {
+        assert_eq!(
+            github_warning("100% failed\r\nretry"),
+            "::warning::100%25 failed%0D%0Aretry"
+        );
     }
 }
