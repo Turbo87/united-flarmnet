@@ -10,6 +10,7 @@ use reqwest_middleware::ClientBuilder;
 use reqwest_retry::{policies::ExponentialBackoff, RetryTransientMiddleware};
 use reqwest_tracing::TracingMiddleware;
 use std::collections::{HashMap, HashSet};
+use std::env;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::PathBuf;
@@ -52,15 +53,8 @@ async fn main() -> anyhow::Result<()> {
 
     let (flarmnet_file, ogn_ddb_records) = join!(flarmnet_fut, ogn_fut);
     let flarmnet_file = flarmnet_file?;
-    let ogn_ddb_records = optional_ogn_records(ogn_ddb_records);
-
-    let weglide_devices = match weglide_fut.await {
-        Ok(devices) => devices,
-        Err(err) => {
-            warn!("failed to fetch weglide devices: {err}");
-            Vec::new()
-        }
-    };
+    let ogn_ddb_records = optional_devices("OGN devices", ogn_ddb_records);
+    let weglide_devices = optional_devices("WeGlide devices", weglide_fut.await);
 
     let mut flarmnet_map: HashMap<_, _> = flarmnet_file
         .records
@@ -79,7 +73,7 @@ async fn main() -> anyhow::Result<()> {
 
     let mut weglide_map: HashMap<_, _> = weglide_devices
         .into_iter()
-        .map(|record| (record.id.to_lowercase(), record))
+        .map(|record| (record.device_id.to_lowercase(), record))
         .collect();
 
     debug!(weglide_count = weglide_map.len());
@@ -117,7 +111,7 @@ async fn main() -> anyhow::Result<()> {
 
     let xcsoar_records = merged
         .iter()
-        .filter_map(|merged| sanitize_record_for_xcsoar(&merged.record))
+        .filter_map(MergedRecord::xcsoar_record)
         .collect();
     let xcsoar_file = ::flarmnet::File {
         version: flarmnet_file.version,
@@ -167,24 +161,68 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn optional_ogn_records(result: anyhow::Result<Vec<ogn::Device>>) -> Vec<ogn::Device> {
+fn optional_devices(source: &str, result: anyhow::Result<Vec<ogn::Device>>) -> Vec<ogn::Device> {
     result.unwrap_or_else(|error| {
-        warn!("failed to fetch OGN devices: {error}");
+        let message = format!("failed to fetch {source}: {error}");
+        warn!("{message}");
+        if env::var_os("GITHUB_ACTIONS").is_some() {
+            println!("{}", github_warning(&message));
+        }
         Vec::new()
     })
 }
 
+/// Formats `message` as a GitHub Actions workflow command that shows a warning
+/// annotation on the run.
+///
+/// GitHub requires `%`, CR and LF in the message to be percent-encoded.
+fn github_warning(message: &str) -> String {
+    let message = message
+        .replace('%', "%25")
+        .replace('\r', "%0D")
+        .replace('\n', "%0A");
+    format!("::warning::{message}")
+}
+
+/// Registration field length of the XCSoar format, in characters.
+const XCSOAR_REGISTRATION_LENGTH: usize = 7;
+
 struct MergedRecord {
     record: ::flarmnet::Record,
+    ogn_registration: Option<String>,
     user: Option<weglide::UserRef>,
+}
+
+impl MergedRecord {
+    /// Returns the sanitized record for `united.fln`, or `None` if it has no data.
+    ///
+    /// A registration that doesn't fit the XCSoar format is replaced by the
+    /// OGN registration of the same device, because the writer cuts off
+    /// longer values. WeGlide adds dashes to registrations, which can push
+    /// them past the limit while the OGN value of the same device fits.
+    fn xcsoar_record(&self) -> Option<::flarmnet::Record> {
+        let too_long = self.record.registration.chars().count() > XCSOAR_REGISTRATION_LENGTH;
+        let registration = match &self.ogn_registration {
+            Some(ogn) if too_long => ogn,
+            _ => &self.record.registration,
+        };
+        let record = ::flarmnet::Record {
+            registration: registration.clone(),
+            ..self.record.clone()
+        };
+        sanitize_record_for_xcsoar(&record)
+    }
 }
 
 fn merge(
     flarmnet_record: Option<::flarmnet::Record>,
     ogn_device: Option<ogn::Device>,
-    weglide_device: Option<weglide::Device>,
+    weglide_device: Option<ogn::Device>,
 ) -> Option<MergedRecord> {
-    let mut merged = ogn_device.map(|it| it.into_flarmnet_record());
+    let ogn_registration = ogn_device.as_ref().map(|it| it.registration.clone());
+    let mut merged = weglide_device
+        .or(ogn_device)
+        .map(|it| it.into_flarmnet_record());
 
     merged = match (merged, flarmnet_record) {
         (None, None) => None,
@@ -208,145 +246,130 @@ fn merge(
         }
     };
 
-    match (merged, weglide_device) {
-        (None, None) => None,
-        (Some(record), None) => Some(MergedRecord { record, user: None }),
-        (None, Some(device)) => {
-            let user = Some(device.user.clone());
-            Some(MergedRecord {
-                record: device.into_flarmnet_record(),
-                user,
-            })
-        }
-        (Some(mut merged), Some(device)) => {
-            let mut user = None;
-            if merged.call_sign == device.competition_id.unwrap_or_default() {
-                merged.pilot_name = device.user.name.clone();
-                user = Some(device.user);
-
-                if merged.registration.is_empty() {
-                    merged.registration = device.name.unwrap_or_default();
-                }
-
-                if merged.plane_type.is_empty() {
-                    merged.plane_type = device.aircraft.map(|it| it.name).unwrap_or_default();
-                }
-            }
-            Some(MergedRecord {
-                record: merged,
-                user,
-            })
-        }
-    }
+    merged.map(|record| MergedRecord {
+        record,
+        ogn_registration,
+        user: None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use anyhow::anyhow;
-    use serde_json::{json, Value};
+    use serde_json::json;
 
     #[test]
-    fn test_missing_ogn_data_is_ignored() {
-        let records = optional_ogn_records(Err(anyhow!("OGN unavailable")));
+    fn test_missing_devices_are_ignored() {
+        let records = optional_devices("OGN devices", Err(anyhow!("OGN unavailable")));
 
         assert!(records.is_empty());
     }
 
-    fn export_weglide(user: Value, call_sign: Option<&str>) -> Value {
-        let device = serde_json::from_value(json!({
-            "id": "ABCDEF",
-            "name": "D-1234",
-            "competition_id": "XY",
-            "until": null,
-            "user": user,
+    fn ogn_device(registration: &str, cn: &str) -> ogn::Device {
+        serde_json::from_value(json!({
+            "device_id": "ABCDEF",
+            "aircraft_model": "ASK 21",
+            "registration": registration,
+            "cn": cn,
         }))
-        .unwrap();
-        let record = call_sign.map(|call_sign| ::flarmnet::Record {
+        .unwrap()
+    }
+
+    fn flarmnet_record(call_sign: &str) -> ::flarmnet::Record {
+        ::flarmnet::Record {
             flarm_id: "ABCDEF".into(),
-            pilot_name: "Existing pilot".into(),
-            airfield: String::new(),
-            plane_type: String::new(),
-            registration: "D-1234".into(),
+            pilot_name: "FlarmNet pilot".into(),
+            airfield: "EDKA".into(),
+            plane_type: "ASW 28".into(),
+            registration: "D-9999".into(),
             call_sign: call_sign.into(),
-            frequency: String::new(),
-        });
-        let merged = merge(record, None, Some(device)).unwrap();
-        let record = SerializableRecord::from_record(&merged.record, merged.user.as_ref());
-        serde_json::to_value(record).unwrap()
-    }
-
-    #[test]
-    fn test_weglide_profile_fields() {
-        for call_sign in [None, Some("XY")] {
-            let exported = export_weglide(
-                json!({
-                    "id": 123,
-                    "name": "Pilot",
-                    "image": "123/profile/photo.jpg",
-                    "club": { "id": 456, "name": "Gliding Club" },
-                }),
-                call_sign,
-            );
-            assert_eq!(
-                exported,
-                json!({
-                    "flarm_id": "ABCDEF",
-                    "pilot_name": "Pilot",
-                    "registration": "D-1234",
-                    "call_sign": "XY",
-                    "image_url": "https://files.weglide.org/123/profile/photo.jpg",
-                    "weglide_user_id": 123,
-                    "club_name": "Gliding Club",
-                    "weglide_club_id": 456,
-                })
-            );
+            frequency: "123.450".into(),
         }
     }
 
     #[test]
-    fn test_missing_weglide_profile_fields() {
-        for extra in [
-            json!({}),
-            json!({"image": null, "club": null}),
-            json!({"image": ""}),
-        ] {
-            let mut user = json!({ "id": 123, "name": "Pilot" });
-            user.as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            assert_eq!(
-                export_weglide(user, None),
-                json!({
-                    "flarm_id": "ABCDEF",
-                    "pilot_name": "Pilot",
-                    "registration": "D-1234",
-                    "call_sign": "XY",
-                    "weglide_user_id": 123,
-                })
-            );
-        }
-    }
+    fn test_flarmnet_details_complete_matching_ogn_device() {
+        let device = ogn_device("", "XY");
+        let merged = merge(Some(flarmnet_record("XY")), Some(device), None).unwrap();
 
-    #[test]
-    fn test_mismatched_weglide_profile_is_omitted() {
-        let exported = export_weglide(
-            json!({
-                "id": 123,
-                "name": "Pilot",
-                "image": "123/profile/photo.jpg",
-                "club": { "id": 456, "name": "Gliding Club" },
-            }),
-            Some("ZZ"),
-        );
         assert_eq!(
-            exported,
-            json!({
-                "flarm_id": "ABCDEF",
-                "pilot_name": "Existing pilot",
-                "registration": "D-1234",
-                "call_sign": "ZZ",
-            })
+            merged.record,
+            ::flarmnet::Record {
+                flarm_id: "ABCDEF".into(),
+                pilot_name: "FlarmNet pilot".into(),
+                airfield: "EDKA".into(),
+                plane_type: "ASK 21".into(),
+                registration: "D-9999".into(),
+                call_sign: "XY".into(),
+                frequency: "123.450".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_weglide_device_replaces_ogn_device() {
+        let ogn = ogn_device("D1234", "ZZ");
+        let weglide = ogn_device("D-1234", "XY");
+        let merged = merge(Some(flarmnet_record("XY")), Some(ogn), Some(weglide)).unwrap();
+
+        assert_eq!(
+            merged.record,
+            ::flarmnet::Record {
+                flarm_id: "ABCDEF".into(),
+                pilot_name: "FlarmNet pilot".into(),
+                airfield: "EDKA".into(),
+                plane_type: "ASK 21".into(),
+                registration: "D-1234".into(),
+                call_sign: "XY".into(),
+                frequency: "123.450".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_flarmnet_details_skip_mismatched_ogn_device() {
+        let device = ogn_device("D-1234", "XY");
+        let merged = merge(Some(flarmnet_record("ZZ")), Some(device), None).unwrap();
+
+        assert_eq!(
+            merged.record,
+            ::flarmnet::Record {
+                flarm_id: "ABCDEF".into(),
+                pilot_name: "".into(),
+                airfield: "".into(),
+                plane_type: "ASK 21".into(),
+                registration: "D-1234".into(),
+                call_sign: "XY".into(),
+                frequency: "".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_xcsoar_record_uses_ogn_registration_when_weglide_registration_is_too_long() {
+        let ogn = ogn_device("OKDUG45", "XY");
+        let weglide = ogn_device("OK-DUG45", "XY");
+        let merged = merge(None, Some(ogn), Some(weglide)).unwrap();
+
+        assert_eq!(merged.record.registration, "OK-DUG45");
+        assert_eq!(merged.xcsoar_record().unwrap().registration, "OKDUG45");
+    }
+
+    #[test]
+    fn test_xcsoar_record_keeps_weglide_registration_that_fits() {
+        let ogn = ogn_device("D1234", "XY");
+        let weglide = ogn_device("D-1234", "XY");
+        let merged = merge(None, Some(ogn), Some(weglide)).unwrap();
+
+        assert_eq!(merged.xcsoar_record().unwrap().registration, "D-1234");
+    }
+
+    #[test]
+    fn test_github_warning_escapes_message() {
+        assert_eq!(
+            github_warning("100% failed\r\nretry"),
+            "::warning::100%25 failed%0D%0Aretry"
         );
     }
 }

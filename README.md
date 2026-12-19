@@ -1,12 +1,12 @@
 united-flarmnet
 ==============================================================================
 
-Merging [FlarmNet], [OGN] and [WeGlide live tracking] data into a single
+Merging [FlarmNet], [OGN] and [WeGlide] device data into a single
 FlarmNet file.
 
 [FlarmNet]: https://www.flarmnet.org/
 [OGN]: http://ddb.glidernet.org/
-[WeGlide live tracking]: https://www.weglide.org/live/
+[WeGlide]: https://www.weglide.org/
 
 
 Usage
