@@ -253,6 +253,66 @@ mod tests {
         assert!(records.is_empty());
     }
 
+    fn ogn_device(registration: &str, cn: &str) -> ogn::Device {
+        serde_json::from_value(json!({
+            "device_id": "ABCDEF",
+            "aircraft_model": "ASK 21",
+            "registration": registration,
+            "cn": cn,
+        }))
+        .unwrap()
+    }
+
+    fn flarmnet_record(call_sign: &str) -> ::flarmnet::Record {
+        ::flarmnet::Record {
+            flarm_id: "ABCDEF".into(),
+            pilot_name: "FlarmNet pilot".into(),
+            airfield: "EDKA".into(),
+            plane_type: "ASW 28".into(),
+            registration: "D-9999".into(),
+            call_sign: call_sign.into(),
+            frequency: "123.450".into(),
+        }
+    }
+
+    #[test]
+    fn test_flarmnet_details_complete_matching_ogn_device() {
+        let device = ogn_device("", "XY");
+        let merged = merge(Some(flarmnet_record("XY")), Some(device), None).unwrap();
+
+        assert_eq!(
+            merged.record,
+            ::flarmnet::Record {
+                flarm_id: "ABCDEF".into(),
+                pilot_name: "FlarmNet pilot".into(),
+                airfield: "EDKA".into(),
+                plane_type: "ASK 21".into(),
+                registration: "D-9999".into(),
+                call_sign: "XY".into(),
+                frequency: "123.450".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_flarmnet_details_skip_mismatched_ogn_device() {
+        let device = ogn_device("D-1234", "XY");
+        let merged = merge(Some(flarmnet_record("ZZ")), Some(device), None).unwrap();
+
+        assert_eq!(
+            merged.record,
+            ::flarmnet::Record {
+                flarm_id: "ABCDEF".into(),
+                pilot_name: "".into(),
+                airfield: "".into(),
+                plane_type: "ASK 21".into(),
+                registration: "D-1234".into(),
+                call_sign: "XY".into(),
+                frequency: "".into(),
+            }
+        );
+    }
+
     fn export_weglide(user: Value, call_sign: Option<&str>) -> Value {
         let device = serde_json::from_value(json!({
             "id": "ABCDEF",
