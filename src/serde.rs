@@ -64,6 +64,7 @@ impl<'a> SerializableRecord<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::weglide::ClubRef;
 
     #[test]
     fn test_serialize_record() {
@@ -108,6 +109,70 @@ mod tests {
           "registration": "D-1234"
         }
         "#);
+    }
+
+    fn weglide_record() -> Record {
+        Record {
+            flarm_id: "ABCDEF".to_string(),
+            pilot_name: "Pilot".to_string(),
+            airfield: "".to_string(),
+            plane_type: "".to_string(),
+            registration: "D-1234".to_string(),
+            call_sign: "XY".to_string(),
+            frequency: "".to_string(),
+        }
+    }
+
+    #[test]
+    fn test_weglide_profile_fields() {
+        let record = weglide_record();
+        let user = UserRef {
+            id: 123,
+            name: "Pilot".to_string(),
+            image: Some("123/profile/photo.jpg".to_string()),
+            club: Some(ClubRef {
+                id: 456,
+                name: "Gliding Club".to_string(),
+            }),
+        };
+
+        insta::assert_json_snapshot!(SerializableRecord::from_record(&record, Some(&user)), @r#"
+        {
+          "flarm_id": "ABCDEF",
+          "pilot_name": "Pilot",
+          "registration": "D-1234",
+          "call_sign": "XY",
+          "image_url": "https://files.weglide.org/123/profile/photo.jpg",
+          "weglide_user_id": 123,
+          "club_name": "Gliding Club",
+          "weglide_club_id": 456
+        }
+        "#);
+    }
+
+    #[test]
+    fn test_missing_weglide_profile_fields() {
+        let record = weglide_record();
+        for image in [None, Some(String::new())] {
+            let user = UserRef {
+                id: 123,
+                name: "Pilot".to_string(),
+                image,
+                club: None,
+            };
+
+            let exported = SerializableRecord::from_record(&record, Some(&user));
+            assert_eq!(
+                serde_json::to_value(exported).unwrap(),
+                serde_json::json!({
+                    "flarm_id": "ABCDEF",
+                    "pilot_name": "Pilot",
+                    "registration": "D-1234",
+                    "call_sign": "XY",
+                    "weglide_user_id": 123,
+                })
+            );
+        }
     }
 
     #[test]
